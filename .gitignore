@@ -1,0 +1,15 @@
+# Compiled binaries & object files
+src/*.o
+src/*.d
+wellengine
+wellengine_v1
+wellengine_v2
+wellengine_v3
+train_nnue
+texel_tune
+
+# Generated self-play datasets & local logs
+selfplay*.txt
+games_*.pgn
+__pycache__/
+*.nnue
