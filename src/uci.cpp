@@ -49,28 +49,61 @@ static void run_datagen(int num_games, int depth, const std::string& out_path) {
         return;
     }
 
-    std::mt19937_64 rng(std::chrono::steady_clock::now().time_since_epoch().count());
+    std::random_device rd;
+    uint64_t seed = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd())
+                  ^ static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())
+                  ^ reinterpret_cast<uintptr_t>(&ofs);
+    std::mt19937_64 rng(seed);
+
     Searcher searcher(16);
+    searcher.set_nnue_weight(100); // Pure NNUE speed (no double-eval with HCE!)
+    searcher.set_contempt(0);
+
     uint64_t total_fens = 0;
     int w_wins = 0, b_wins = 0, draws = 0;
+    int skipped_openings = 0;
 
     auto t0 = std::chrono::steady_clock::now();
 
     for (int g = 0; g < num_games; ++g) {
         Position pos;
-        pos.set_startpos();
-        searcher.clear_tt();
         UndoInfo u;
 
-        // Play 4 to 8 random opening plies for diverse positions
-        int rand_plies = 4 + static_cast<int>(rng() % 5);
-        for (int p = 0; p < rand_plies; ++p) {
-            MoveList legal;
-            movegen::generate_legal(pos, legal);
-            if (legal.count == 0) break;
-            Move m = legal.moves[rng() % legal.count];
-            pos.make_move(m, u);
+        // Opening diversity + quality filter: reject positions already lost (> 350 cp)
+        bool good_opening = false;
+        for (int attempt = 0; attempt < 12; ++attempt) {
+            pos.set_startpos();
+            bool use_book_start = (rng() % 2 == 0);
+            int target_plies = 6 + static_cast<int>(rng() % 5);
+            for (int p = 0; p < target_plies; ++p) {
+                Move m = MOVE_NONE;
+                if (use_book_start && p < 8) {
+                    m = book::probe(pos);
+                }
+                if (m == MOVE_NONE) {
+                    MoveList legal;
+                    movegen::generate_legal(pos, legal);
+                    if (legal.count == 0) break;
+                    m = legal.moves[rng() % legal.count];
+                }
+                pos.make_move(m, u);
+            }
+            if (!pos.in_check() && !pos.is_draw()) {
+                SearchLimits check_lim;
+                check_lim.depth = 3;
+                SearchResult chk = searcher.search(pos, check_lim, false);
+                if (chk.best_move != MOVE_NONE && std::abs(chk.score) <= 350) {
+                    good_opening = true;
+                    break;
+                }
+            }
+            ++skipped_openings;
         }
+        if (!good_opening) {
+            pos.set_startpos();
+        }
+
+        searcher.clear_tt();
 
         struct Sample {
             std::string fen;
@@ -79,8 +112,8 @@ static void run_datagen(int num_games, int depth, const std::string& out_path) {
         std::vector<Sample> samples;
         samples.reserve(128);
 
-        double result = 0.5; // White perspective
-        int adj_win = 0, adj_loss = 0;
+        double result = 0.5;
+        int adj_win = 0, adj_loss = 0, adj_draw = 0;
 
         for (int ply = 0; ply < 180; ++ply) {
             if (pos.is_draw()) {
@@ -90,11 +123,8 @@ static void run_datagen(int num_games, int depth, const std::string& out_path) {
             MoveList legal;
             movegen::generate_legal(pos, legal);
             if (legal.count == 0) {
-                if (pos.in_check()) {
-                    result = (pos.side_to_move() == WHITE) ? 0.0 : 1.0;
-                } else {
-                    result = 0.5;
-                }
+                if (pos.in_check()) result = (pos.side_to_move() == WHITE) ? 0.0 : 1.0;
+                else result = 0.5;
                 break;
             }
 
@@ -105,18 +135,23 @@ static void run_datagen(int num_games, int depth, const std::string& out_path) {
 
             int white_cp = (pos.side_to_move() == WHITE) ? res.score : -res.score;
 
-            // Record quiet, non-check positions
-            if (!pos.in_check() && !move_is_capture(res.best_move) && move_promo(res.best_move) == NO_PIECE_TYPE && std::abs(res.score) < SCORE_MATE_IN_MAX) {
+            // Strict quality filter: quiet position, no check/capture/promo, non-extreme score
+            if (!pos.in_check() && !move_is_capture(res.best_move) &&
+                move_promo(res.best_move) == NO_PIECE_TYPE &&
+                std::abs(res.score) < SCORE_MATE_IN_MAX &&
+                std::abs(white_cp) <= 1400) {
                 samples.push_back({pos.get_fen(), white_cp});
             }
 
-            // Adjudication for speed
-            if (white_cp >= 850) { ++adj_win; adj_loss = 0; }
-            else if (white_cp <= -850) { ++adj_loss; adj_win = 0; }
-            else { adj_win = 0; adj_loss = 0; }
+            // Win/Loss adjudication (saves wasted tail plies, cleaner WDL labels)
+            if (white_cp >= 700) { ++adj_win; adj_loss = 0; adj_draw = 0; }
+            else if (white_cp <= -700) { ++adj_loss; adj_win = 0; adj_draw = 0; }
+            else if (ply >= 56 && std::abs(white_cp) <= 12) { ++adj_draw; adj_win = 0; adj_loss = 0; }
+            else { adj_win = 0; adj_loss = 0; adj_draw = 0; }
 
             if (adj_win >= 4) { result = 1.0; break; }
             if (adj_loss >= 4) { result = 0.0; break; }
+            if (adj_draw >= 8) { result = 0.5; break; }
 
             pos.make_move(res.best_move, u);
         }
@@ -130,12 +165,14 @@ static void run_datagen(int num_games, int depth, const std::string& out_path) {
         }
         total_fens += samples.size();
 
-        if ((g + 1) % 25 == 0 || g + 1 == num_games) {
+        if ((g + 1) % 50 == 0 || g + 1 == num_games) {
             auto t1 = std::chrono::steady_clock::now();
-            double secs = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count() / 1000.0;
+            double secs = std::max(0.001, std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count() / 1000.0);
             std::cout << "[datagen] game " << (g + 1) << "/" << num_games
                       << " | samples=" << total_fens
+                      << " | pos/s=" << static_cast<int>(total_fens / secs)
                       << " | W/D/L=" << w_wins << "/" << draws << "/" << b_wins
+                      << " | skipped_open=" << skipped_openings
                       << " | " << secs << "s" << std::endl;
         }
     }
