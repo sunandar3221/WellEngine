@@ -1,5 +1,5 @@
 CXX := g++
-OPTFLAGS := -O3 -march=native
+OPTFLAGS := -O3 -march=native -flto
 CXXFLAGS := -std=c++20 $(OPTFLAGS) -DNDEBUG -Wall -Wextra -Wno-unused-parameter -pthread -MMD -MP
 LDFLAGS :=
 TARGET := wellengine

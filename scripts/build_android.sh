@@ -64,17 +64,17 @@ TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin"
 case "$ABI" in
     arm64-v8a)
         COMPILER="$TOOLCHAIN/aarch64-linux-android${API}-clang++"
-        OPTFLAGS="-O3 -march=armv8-a+simd"
+        OPTFLAGS="-O3 -march=armv8-a+simd -flto"
         OUT="wellengine-android-arm64-v8a"
         ;;
     armeabi-v7a)
         COMPILER="$TOOLCHAIN/armv7a-linux-androideabi${API}-clang++"
-        OPTFLAGS="-O3 -march=armv7-a -mfpu=neon -mfloat-abi=softfp"
+        OPTFLAGS="-O3 -march=armv7-a -mfpu=neon -mfloat-abi=softfp -flto"
         OUT="wellengine-android-armeabi-v7a"
         ;;
     x86_64)
         COMPILER="$TOOLCHAIN/x86_64-linux-android${API}-clang++"
-        OPTFLAGS="-O3"
+        OPTFLAGS="-O3 -flto"
         OUT="wellengine-android-x86_64"
         ;;
     *)

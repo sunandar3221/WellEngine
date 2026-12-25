@@ -396,8 +396,55 @@ def compute_time_limit(state: dict, is_white: bool, overhead: float) -> chess.en
     return chess.engine.Limit(time=think)
 
 
-def play_game(game_id: str, session: requests.Session, bstate: BotState):
+def make_session(token: str) -> requests.Session:
+    s = requests.Session()
+    s.headers.update({"Authorization": f"Bearer {token}"})
+    return s
+
+
+def start_game(game_id: str, bstate: BotState, source: str = "event") -> None:
+    if not game_id:
+        return
+    with bstate.lock:
+        if game_id in bstate.active_games:
+            return
+        bstate.active_games.add(game_id)
+    print(f"[GAME {game_id}] Terdeteksi ({source}), memulai engine...", flush=True)
+    t = threading.Thread(
+        target=play_game,
+        args=(game_id, bstate),
+        daemon=True,
+    )
+    t.start()
+
+
+def check_ongoing_games(session: requests.Session, bstate: BotState) -> int:
+    """Poll GET /api/account/playing so pre-existing or missed games are always detected."""
+    try:
+        r = session.get(f"{LICHESS_API}/api/account/playing", timeout=(10, 20))
+        if r.status_code != 200:
+            print(f"[POLL] /api/account/playing status {r.status_code}: {r.text[:120]}", flush=True)
+            return 0
+        now_playing = r.json().get("nowPlaying", [])
+        for g in now_playing:
+            gid = g.get("gameId") or g.get("fullId", "")[:8]
+            if gid:
+                start_game(gid, bstate, source="nowPlaying")
+        return len(now_playing)
+    except requests.RequestException as exc:
+        print(f"[NET] Gagal cek game aktif: {exc}", flush=True)
+        return 0
+
+
+def ongoing_poller(token: str, bstate: BotState) -> None:
+    poller_session = make_session(token)
+    while not bstate.stop_event.wait(10.0):
+        check_ongoing_games(poller_session, bstate)
+
+
+def play_game(game_id: str, bstate: BotState):
     args = bstate.args
+    game_session = make_session(args.token)
     engine: Optional[chess.engine.SimpleEngine] = None
     url = f"{LICHESS_API}/api/bot/game/stream/{game_id}"
     print(f"[GAME {game_id}] Connecting to stream...", flush=True)
@@ -407,61 +454,79 @@ def play_game(game_id: str, session: requests.Session, bstate: BotState):
         is_white: Optional[bool] = None
         initial_board = chess.Board()
         board = initial_board.copy()
+        game_over = False
 
-        with session.get(url, stream=True, timeout=60) as resp:
-            resp.raise_for_status()
-            for raw in resp.iter_lines():
-                if bstate.stop_event.is_set():
-                    break
-                if not raw:
-                    continue
-                event = json.loads(raw.decode("utf-8"))
-                etype = event.get("type")
-
-                if etype == "gameFull":
-                    white_id = (event.get("white") or {}).get("id", "")
-                    is_white = (white_id.lower() == bstate.bot_id.lower())
-                    state = event.get("state", {})
-                    init_fen = event.get("initialFen", "startpos")
-                    initial_board = chess.Board() if init_fen == "startpos" else chess.Board(init_fen)
-                    board = initial_board.copy()
-                    print(f"[GAME {game_id}] Started as {'WHITE' if is_white else 'BLACK'}", flush=True)
-                elif etype == "gameState":
-                    state = event
-                    board = initial_board.copy()
-                else:
-                    continue
-
-                if state.get("status") not in ("created", "started"):
-                    status = state.get("status")
-                    winner = state.get("winner")
-                    if is_white is not None:
-                        bstate.record_result(winner, is_white)
-                    print(f"[GAME {game_id}] Finished: {status} (winner={winner or 'draw'})", flush=True)
-                    break
-
-                moves_str = state.get("moves", "").strip()
-                if moves_str:
-                    for uci_m in moves_str.split():
-                        m = chess.Move.from_uci(uci_m)
-                        if m in board.legal_moves:
-                            board.push(m)
-
-                if is_white is not None and not board.is_game_over():
-                    my_turn = (board.turn == chess.WHITE) == is_white
-                    if my_turn:
-                        limit = compute_time_limit(state, is_white, args.move_overhead)
-                        res = engine.play(board, limit)
-                        if res.move is None:
-                            print(f"[GAME {game_id}] Engine returned no move.", flush=True)
+        while not bstate.stop_event.is_set() and not game_over:
+            try:
+                with game_session.get(url, stream=True, timeout=(15, 90)) as resp:
+                    if resp.status_code in (401, 403, 404):
+                        print(f"[GAME {game_id}] HTTP {resp.status_code}: {resp.text[:160]}", flush=True)
+                        break
+                    resp.raise_for_status()
+                    for raw in resp.iter_lines():
+                        if bstate.stop_event.is_set():
+                            break
+                        if not raw:
                             continue
-                        move_uci = res.move.uci()
-                        mv_url = f"{LICHESS_API}/api/bot/game/{game_id}/move/{move_uci}"
-                        r = session.post(mv_url, timeout=15)
-                        if r.status_code != 200:
-                            print(f"[GAME {game_id}] Move {move_uci} error {r.status_code}: {r.text}", flush=True)
+                        event = json.loads(raw.decode("utf-8"))
+                        etype = event.get("type")
+
+                        if etype == "gameFull":
+                            white_id = (event.get("white") or {}).get("id", "")
+                            black_id = (event.get("black") or {}).get("id", "")
+                            if white_id and white_id.lower() == bstate.bot_id.lower():
+                                is_white = True
+                            elif black_id and black_id.lower() == bstate.bot_id.lower():
+                                is_white = False
+                            else:
+                                is_white = ((event.get("white") or {}).get("name", "").lower() == bstate.bot_name.lower())
+                            state = event.get("state", {})
+                            init_fen = event.get("initialFen", "startpos")
+                            initial_board = chess.Board() if init_fen == "startpos" else chess.Board(init_fen)
+                            board = initial_board.copy()
+                            print(f"[GAME {game_id}] Started as {'WHITE' if is_white else 'BLACK'} (status={state.get('status')})", flush=True)
+                        elif etype == "gameState":
+                            state = event
+                            board = initial_board.copy()
                         else:
-                            print(f"[GAME {game_id}] Played {move_uci} ({limit.time:.2f}s)", flush=True)
+                            continue
+
+                        if state.get("status") not in ("created", "started"):
+                            status = state.get("status")
+                            winner = state.get("winner")
+                            if is_white is not None:
+                                bstate.record_result(winner, is_white)
+                            print(f"[GAME {game_id}] Finished: {status} (winner={winner or 'draw'})", flush=True)
+                            game_over = True
+                            break
+
+                        moves_str = state.get("moves", "").strip()
+                        if moves_str:
+                            for uci_m in moves_str.split():
+                                m = chess.Move.from_uci(uci_m)
+                                if m in board.legal_moves:
+                                    board.push(m)
+
+                        if is_white is not None and not board.is_game_over():
+                            my_turn = (board.turn == chess.WHITE) == is_white
+                            if my_turn:
+                                limit = compute_time_limit(state, is_white, args.move_overhead)
+                                res = engine.play(board, limit)
+                                if res.move is None:
+                                    print(f"[GAME {game_id}] Engine returned no move.", flush=True)
+                                    continue
+                                move_uci = res.move.uci()
+                                mv_url = f"{LICHESS_API}/api/bot/game/{game_id}/move/{move_uci}"
+                                r = game_session.post(mv_url, timeout=(10, 15))
+                                if r.status_code != 200:
+                                    print(f"[GAME {game_id}] Move {move_uci} error {r.status_code}: {r.text}", flush=True)
+                                else:
+                                    print(f"[GAME {game_id}] Played {move_uci} ({limit.time:.2f}s)", flush=True)
+            except requests.RequestException as exc:
+                if bstate.stop_event.is_set() or game_over:
+                    break
+                print(f"[GAME {game_id}] Koneksi terputus ({exc}). Reconnect dalam 5s...", flush=True)
+                bstate.stop_event.wait(5.0)
     except Exception as exc:
         print(f"[GAME {game_id}] Error: {exc}", flush=True)
     finally:
@@ -613,10 +678,21 @@ def main() -> int:
         print("Di Termux Android, pastikan file diekstrak ke dalam folder home (~), bukan /sdcard/.", file=sys.stderr)
         return 1
 
-    session = requests.Session()
-    session.headers.update({"Authorization": f"Bearer {args.token}"})
+    session = make_session(args.token)
 
-    acct = session.get(f"{LICHESS_API}/api/account", timeout=15)
+    acct = None
+    while True:
+        try:
+            acct = session.get(f"{LICHESS_API}/api/account", timeout=(10, 20))
+            break
+        except requests.RequestException as exc:
+            print(f"[NET] Tidak bisa terhubung ke lichess.org ({exc.__class__.__name__}). Cek koneksi internet / DNS Termux. Coba lagi dalam 5s...", flush=True)
+            try:
+                time.sleep(5)
+            except KeyboardInterrupt:
+                print("\nDibatalkan.", flush=True)
+                return 0
+
     if acct.status_code != 200:
         print(f"ERROR: Auth failed ({acct.status_code}): {acct.text}", file=sys.stderr)
         print("Jalankan ulang dengan --setup untuk mengganti token.", file=sys.stderr)
@@ -632,6 +708,14 @@ def main() -> int:
 
     bstate = BotState(args, bot_id, bot_name)
 
+    # Immediately catch any ongoing games that started before the bot connected
+    found_now = check_ongoing_games(session, bstate)
+    if found_now:
+        print(f"[INIT] Ditemukan {found_now} game aktif di akun.", flush=True)
+
+    poller_thread = threading.Thread(target=ongoing_poller, args=(args.token, bstate), daemon=True)
+    poller_thread.start()
+
     if not args.no_interactive and sys.stdin.isatty():
         console_thread = threading.Thread(target=interactive_console, args=(session, bstate), daemon=True)
         console_thread.start()
@@ -639,7 +723,8 @@ def main() -> int:
     print("Listening for Lichess challenges and games... (Ctrl+C to stop)", flush=True)
     while not bstate.stop_event.is_set():
         try:
-            with session.get(f"{LICHESS_API}/api/stream/event", stream=True, timeout=60) as resp:
+            check_ongoing_games(session, bstate)
+            with session.get(f"{LICHESS_API}/api/stream/event", stream=True, timeout=(15, 90)) as resp:
                 resp.raise_for_status()
                 for raw in resp.iter_lines():
                     if bstate.stop_event.is_set():
@@ -655,30 +740,19 @@ def main() -> int:
                         challenger = (ch.get("challenger") or {}).get("name", "?")
                         ok, reason = should_accept(ch, bstate)
                         if ok:
-                            session.post(f"{LICHESS_API}/api/challenge/{cid}/accept", timeout=15)
+                            session.post(f"{LICHESS_API}/api/challenge/{cid}/accept", timeout=(10, 15))
                             print(f"[CHALLENGE] Accepted {cid} from {challenger}", flush=True)
                         else:
                             session.post(
                                 f"{LICHESS_API}/api/challenge/{cid}/decline",
                                 json={"reason": reason},
-                                timeout=15,
+                                timeout=(10, 15),
                             )
                             print(f"[CHALLENGE] Declined {cid} from {challenger} ({reason})", flush=True)
 
                     elif etype == "gameStart":
                         game_id = (event.get("game") or {}).get("id", "")
-                        if not game_id:
-                            continue
-                        with bstate.lock:
-                            if game_id in bstate.active_games:
-                                continue
-                            bstate.active_games.add(game_id)
-                        t = threading.Thread(
-                            target=play_game,
-                            args=(game_id, session, bstate),
-                            daemon=True,
-                        )
-                        t.start()
+                        start_game(game_id, bstate, source="event")
         except KeyboardInterrupt:
             print("\nStopping Lichess bot.", flush=True)
             bstate.stop_event.set()
@@ -687,7 +761,7 @@ def main() -> int:
             if bstate.stop_event.is_set():
                 break
             print(f"[STREAM] Reconnecting in 5s after error: {exc}", flush=True)
-            time.sleep(5)
+            bstate.stop_event.wait(5.0)
 
     return 0
 
