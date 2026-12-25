@@ -2,6 +2,7 @@
 src/*.o
 src/*.d
 wellengine
+wellengine-android-*
 wellengine_v1
 wellengine_v2
 wellengine_v3

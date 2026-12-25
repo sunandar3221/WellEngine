@@ -1,0 +1,53 @@
+token: "${LICHESS_TOKEN}"
+url: "https://lichess.org/"
+
+engine:
+  dir: "."
+  name: "./wellengine"
+  protocol: "uci"
+  ponder: false
+  uci_options:
+    Hash: 128
+    Threads: 2
+    NNUEFile: "weights/wellengine_v6_18m.nnue"
+    UseNNUE: true
+    NNUEWeight: 100
+    TalOverlay: true
+    TalAggression: 150
+    Contempt: 20
+    OwnBook: true
+  move_overhead: 350
+
+abort_time: 20
+fake_think_time: false
+rate_limiting_delay: 0
+move_overhead: 350
+
+challenge:
+  concurrency: 2
+  sort_by: "best"
+  accept_bot: true
+  only_bot: false
+  max_increment: 180
+  min_increment: 0
+  max_base: 1800
+  min_base: 15
+  variants:
+    - standard
+  time_controls:
+    - bullet
+    - blitz
+    - rapid
+    - classical
+  modes:
+    - casual
+    - rated
+
+greeting:
+  hello: "Hello! I am WellEngine 4.3 (NNUE 18M + Tal style). Good luck!"
+  goodbye: "Good game!"
+  hello_spectators: "Welcome! Watching WellEngine 4.3 (18M Tuned)."
+  goodbye_spectators: "Thanks for watching!"
+
+matchmaking:
+  allow_matchmaking: false
