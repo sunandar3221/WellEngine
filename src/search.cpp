@@ -35,7 +35,7 @@ void SearchWorker::clear_heuristics() {
 
 Score SearchWorker::eval_pos(const Position& pos, int ply) const {
     if (nnue::enabled && nnue::loaded) {
-        Score ns = nnue::evaluate(acc_stack[ply], pos.side_to_move());
+        Score ns = nnue::evaluate(acc_stack[ply], pos.side_to_move()) + eval::tal_overlay(pos);
         int w = owner->nnue_weight();
         if (w >= 100) return ns;
         Score hs = eval::evaluate(pos);
@@ -446,6 +446,10 @@ Score SearchWorker::alpha_beta(Position& pos, int depth, Score alpha, Score beta
                 if (is_pv) --reduction;
                 if (improving) --reduction;
                 if (ply < MAX_PLY && (m == killers[ply][0] || m == killers[ply][1])) --reduction;
+                // Mikhail Tal tactical sharpness: calculate quiet moves attacking enemy king zone deeper!
+                if (eval::tal_overlay_enabled && (bb::king_zone[~us][pos.king_sq(~us)] & sq_bb(move_to(m)))) {
+                    --reduction;
+                }
                 int hist = quiet_hist(us, m, moving, prev_piece, prev_move);
                 reduction -= std::clamp(hist / 6000, -1, 2);
                 reduction = std::clamp(reduction, 0, std::max(0, new_depth - 1));

@@ -271,6 +271,8 @@ static void handle_setoption(Searcher& searcher, std::istringstream& iss) {
         searcher.set_threads(t);
     } else if (name == "TalAggression") {
         eval::tal_aggression = std::max(50, std::min(250, std::stoi(value)));
+    } else if (name == "TalOverlay") {
+        eval::tal_overlay_enabled = (value == "true" || value == "1");
     } else if (name == "Contempt") {
         searcher.set_contempt(std::max(-200, std::min(200, std::stoi(value))));
     } else if (name == "OwnBook") {
@@ -292,8 +294,10 @@ void loop() {
     Position pos;
     pos.set_startpos();
     Searcher searcher(128);
-    // Enable NNUE by default when WENNUE02 model is loaded (beats HCE +3 =0 -1)
+    // Enable NNUE by default when WENNUE02 model is loaded + Mikhail Tal overlay
     nnue::enabled = nnue::loaded;
+    eval::tal_overlay_enabled = true;
+    eval::tal_aggression = 150;
     searcher.set_nnue_weight(100);
 
     std::string line;
@@ -303,11 +307,12 @@ void loop() {
         if (!(iss >> cmd)) continue;
 
         if (cmd == "uci") {
-            std::cout << "id name WellEngine 4.2 (Mikhail Tal + Lazy SMP + NNUE 256x2)\n";
+            std::cout << "id name WellEngine 4.3 (Mikhail Tal + NNUE 256x2)\n";
             std::cout << "id author Original From-Scratch Engine\n";
             std::cout << "option name Hash type spin default 128 min 1 max 1024\n";
             std::cout << "option name Threads type spin default 1 min 1 max 16\n";
-            std::cout << "option name TalAggression type spin default 135 min 50 max 250\n";
+            std::cout << "option name TalAggression type spin default 150 min 50 max 250\n";
+            std::cout << "option name TalOverlay type check default true\n";
             std::cout << "option name Contempt type spin default 20 min -200 max 200\n";
             std::cout << "option name OwnBook type check default true\n";
             std::cout << "option name UseNNUE type check default " << (nnue::loaded ? "true" : "false") << "\n";

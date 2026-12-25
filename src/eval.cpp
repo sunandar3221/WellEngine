@@ -541,6 +541,91 @@ Score evaluate(const Position& pos) {
     return -blended + TEMPO;
 }
 
+bool tal_overlay_enabled = true;
+
+// Lightweight Mikhail Tal king-attack overlay added on top of NNUE (zero retraining required).
+// Returns 0 in queenless/endgame positions so NNUE endgame precision stays 100% intact.
+// Capped cleanly so it seeks sharp attacking compensation WITHOUT blundering material.
+Score tal_overlay(const Position& pos) {
+    if (!tal_overlay_enabled || tal_aggression <= 100) return 0;
+
+    // Only activate when at least one queen is on the board (middlegame attacking phase)
+    if (pos.pieces(QUEEN) == 0) return 0;
+
+    int phase = popcount(pos.pieces(KNIGHT) | pos.pieces(BISHOP))
+              + popcount(pos.pieces(ROOK)) * 2
+              + popcount(pos.pieces(QUEEN)) * 4;
+    if (phase < 10) return 0;
+
+    Bitboard occ = pos.occupied();
+    Bitboard pawns[COLOR_NB] = { pos.pieces(WHITE, PAWN), pos.pieces(BLACK, PAWN) };
+    Square ksq[COLOR_NB] = { pos.king_sq(WHITE), pos.king_sq(BLACK) };
+    Bitboard kzone[COLOR_NB] = {
+        bb::king_zone[WHITE][ksq[WHITE]],
+        bb::king_zone[BLACK][ksq[BLACK]]
+    };
+
+    int att_score[COLOR_NB] = {0, 0};
+    for (int ci = 0; ci < 2; ++ci) {
+        Color us = static_cast<Color>(ci);
+        Color them = ~us;
+        int count = 0;
+        int units = 0;
+
+        Bitboard nb = pos.pieces(us, KNIGHT);
+        while (nb) {
+            Bitboard hits = bb::knight_attacks[pop_lsb(nb)] & kzone[them];
+            if (hits) { ++count; units += 20 * popcount(hits); }
+        }
+        Bitboard bb_p = pos.pieces(us, BISHOP);
+        while (bb_p) {
+            Bitboard hits = bb::bishop_attacks(pop_lsb(bb_p), occ ^ pos.pieces(us, QUEEN)) & kzone[them];
+            if (hits) { ++count; units += 20 * popcount(hits); }
+        }
+        Bitboard rb = pos.pieces(us, ROOK);
+        int kf = file_of(ksq[them]);
+        while (rb) {
+            Square s = pop_lsb(rb);
+            Bitboard hits = bb::rook_attacks(s, occ ^ pos.pieces(us, QUEEN) ^ pos.pieces(us, ROOK)) & kzone[them];
+            if (hits) { ++count; units += 30 * popcount(hits); }
+            int f = file_of(s);
+            if (std::abs(f - kf) <= 1 && (FILE_BB[f] & pawns[us]) == 0) {
+                att_score[us] += ((FILE_BB[f] & pawns[them]) == 0) ? 14 : 8;
+            }
+        }
+        Bitboard qb = pos.pieces(us, QUEEN);
+        while (qb) {
+            Bitboard hits = bb::queen_attacks(pop_lsb(qb), occ) & kzone[them];
+            if (hits) { ++count; units += 45 * popcount(hits); }
+        }
+
+        // Coordinated king attack (2+ pieces hitting the enemy king zone)
+        if (count >= 2 && pos.pieces(us, QUEEN) != 0) {
+            int idx = std::min(15, units / 24);
+            att_score[us] += KING_DANGER_TABLE[idx] / 4;
+        }
+
+        // Enemy king stuck in the center under fire
+        int ek_r = relative_rank(them, rank_of(ksq[them]));
+        if (ek_r == 0 && kf >= 3 && kf <= 4 && count >= 1) {
+            att_score[us] += count * 10;
+        }
+    }
+
+    int raw = att_score[WHITE] - att_score[BLACK];
+    if (raw == 0) return 0;
+
+    // Scale strictly by extra Tal aggressiveness above 100 and taper by phase
+    int scale = tal_aggression - 100; // e.g. 150 -> 50% overlay strength
+    int bonus = (raw * scale * std::min(phase, 24)) / (100 * 24);
+
+    // Safety cap: strong enough to love real Tal sacrifices & attacks, never blindsided into hanging pieces
+    int max_cap = std::min(95, 25 + scale);
+    bonus = std::clamp(bonus, -max_cap, max_cap);
+
+    return (pos.side_to_move() == WHITE) ? bonus : -bonus;
+}
+
 } // namespace eval
 
 } // namespace well
