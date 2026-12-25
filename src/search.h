@@ -41,6 +41,7 @@ struct SearchWorker {
     int16_t conthist[PIECE_NB][SQ_NB][PIECE_NB][SQ_NB];
     int16_t caphist[PIECE_NB][SQ_NB][PIECE_TYPE_NB];
     nnue::Accumulator acc_stack[MAX_PLY + 2];
+    Move root_best_move = MOVE_NONE;
     uint64_t nodes = 0;
 
     void clear_heuristics();

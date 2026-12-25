@@ -97,7 +97,7 @@ def list_nnue_weights() -> list[str]:
                     if os.path.isfile(p) and rp not in seen_real:
                         seen_real.add(rp)
                         found.append(p)
-    found.sort(key=lambda p: (0 if "v6_18m" in p else 1, p))
+    found.sort(key=lambda p: (0 if "pretrain_18m" in p else (1 if "v6_18m" in p else 2), p))
     return found
 
 
@@ -209,9 +209,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--nnue", default=default_nnue, help="Path to NNUE weights file")
     p.add_argument("--threads", type=int, default=int(saved.get("threads", 2)), help="UCI Threads (1-16)")
     p.add_argument("--hash", type=int, default=int(saved.get("hash", 128)), help="UCI Hash in MB (1-1024)")
-    p.add_argument("--tal-aggression", type=int, default=int(saved.get("tal_aggression", 150)), help="TalAggression (50-250)")
-    p.add_argument("--no-tal", action="store_true", default=bool(saved.get("no_tal", False)), help="Disable TalOverlay")
-    p.add_argument("--contempt", type=int, default=int(saved.get("contempt", 20)), help="UCI Contempt (-200..200)")
+    p.add_argument("--tal-aggression", type=int, default=int(saved.get("tal_aggression", 100)), help="TalAggression (50-250)")
+    p.add_argument("--no-tal", action="store_true", default=bool(saved.get("no_tal", True)), help="Disable TalOverlay (default: off for max Elo)")
+    p.add_argument("--contempt", type=int, default=int(saved.get("contempt", 0)), help="UCI Contempt (-200..200)")
     p.add_argument("--no-book", action="store_true", default=bool(saved.get("no_book", False)), help="Disable OwnBook")
     p.add_argument("--move-overhead", type=float, default=float(saved.get("move_overhead", 0.35)), help="Seconds reserved for network latency")
     p.add_argument("--max-games", type=int, default=int(saved.get("max_games", 2)), help="Max concurrent games")

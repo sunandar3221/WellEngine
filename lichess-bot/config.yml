@@ -9,12 +9,12 @@ engine:
   uci_options:
     Hash: 128
     Threads: 2
-    NNUEFile: "weights/wellengine_v6_18m.nnue"
+    NNUEFile: "weights/wellengine_pretrain_18m.nnue"
     UseNNUE: true
     NNUEWeight: 100
-    TalOverlay: true
-    TalAggression: 150
-    Contempt: 20
+    TalOverlay: false
+    TalAggression: 100
+    Contempt: 0
     OwnBook: true
   move_overhead: 350
 

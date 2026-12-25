@@ -19,9 +19,11 @@ int main(int argc, char** argv) {
     }
 
     const char* candidates[] = {
-        "wellengine.nnue",
+        "weights/wellengine_pretrain_18m.nnue",
+        "wellengine_pretrain_18m.nnue",
         "weights/wellengine_v6_18m.nnue",
         "wellengine_v6_18m.nnue",
+        "wellengine.nnue",
     };
     bool ok = false;
     for (const char* name : candidates) {

@@ -294,10 +294,11 @@ void loop() {
     Position pos;
     pos.set_startpos();
     Searcher searcher(128);
-    // Enable NNUE by default when WENNUE02 model is loaded + Mikhail Tal overlay
+    // Enable pure NNUE by default for maximum Elo (TalOverlay remains toggleable via UCI)
     nnue::enabled = nnue::loaded;
-    eval::tal_overlay_enabled = true;
-    eval::tal_aggression = 150;
+    eval::tal_overlay_enabled = false;
+    eval::tal_aggression = 100;
+    searcher.set_contempt(0);
     searcher.set_nnue_weight(100);
 
     std::string line;
@@ -307,17 +308,17 @@ void loop() {
         if (!(iss >> cmd)) continue;
 
         if (cmd == "uci") {
-            std::cout << "id name WellEngine 4.3 (Mikhail Tal + NNUE 256x2)\n";
+            std::cout << "id name WellEngine 4.4 (NNUE 256x2 MaxElo)\n";
             std::cout << "id author Original From-Scratch Engine\n";
             std::cout << "option name Hash type spin default 128 min 1 max 1024\n";
             std::cout << "option name Threads type spin default 1 min 1 max 16\n";
-            std::cout << "option name TalAggression type spin default 150 min 50 max 250\n";
-            std::cout << "option name TalOverlay type check default true\n";
-            std::cout << "option name Contempt type spin default 20 min -200 max 200\n";
+            std::cout << "option name TalAggression type spin default 100 min 50 max 250\n";
+            std::cout << "option name TalOverlay type check default false\n";
+            std::cout << "option name Contempt type spin default 0 min -200 max 200\n";
             std::cout << "option name OwnBook type check default true\n";
             std::cout << "option name UseNNUE type check default " << (nnue::loaded ? "true" : "false") << "\n";
             std::cout << "option name NNUEWeight type spin default 100 min 0 max 100\n";
-            std::cout << "option name NNUEFile type string default wellengine.nnue\n";
+            std::cout << "option name NNUEFile type string default wellengine_pretrain_18m.nnue\n";
             std::cout << "uciok\n" << std::flush;
         } else if (cmd == "isready") {
             std::cout << "readyok\n" << std::flush;

@@ -132,7 +132,7 @@ void SearchWorker::score_moves(const Position& pos, const MoveList& list, Move t
 
 void SearchWorker::update_history(Color us, Move best, Piece best_piece, Piece prev_piece, Move prev_move,
                                   const Move* quiets_tried, const Piece* quiet_pieces, int num_quiets, int depth) {
-    int bonus = std::min(1800, depth * depth * 14);
+    int bonus = std::min(2000, depth * depth * 16 + depth * 10);
     auto apply_main = [&](Move m, int delta) {
         int& h = history[us][move_from(m)][move_to(m)];
         h += delta - h * std::abs(delta) / 16384;
@@ -188,7 +188,7 @@ Score SearchWorker::qsearch(Position& pos, Score alpha, Score beta, int ply) {
     Score stand_pat = -SCORE_INF;
     if (!in_chk) {
         stand_pat = eval_pos(pos, ply);
-        if (stand_pat >= beta) return beta;
+        if (stand_pat >= beta) return stand_pat;
         if (stand_pat > alpha) alpha = stand_pat;
     }
 
@@ -226,8 +226,8 @@ Score SearchWorker::qsearch(Position& pos, Score alpha, Score beta, int ply) {
             best_score = score;
             best_move = m;
             if (score >= beta) {
-                owner->tt().store(pos.hash(), m, TranspositionTable::score_to_tt(beta, ply), 0, TT_LOWER);
-                return beta;
+                owner->tt().store(pos.hash(), m, TranspositionTable::score_to_tt(score, ply), 0, TT_LOWER);
+                return score;
             }
             if (score > alpha) alpha = score;
         }
@@ -237,9 +237,9 @@ Score SearchWorker::qsearch(Position& pos, Score alpha, Score beta, int ply) {
         return -SCORE_MATE + ply;
     }
 
-    TTFlag flag = (alpha > orig_alpha) ? TT_EXACT : TT_UPPER;
-    owner->tt().store(pos.hash(), best_move, TranspositionTable::score_to_tt(alpha, ply), 0, flag);
-    return alpha;
+    TTFlag flag = (best_score > orig_alpha) ? TT_EXACT : TT_UPPER;
+    owner->tt().store(pos.hash(), best_move, TranspositionTable::score_to_tt(best_score, ply), 0, flag);
+    return best_score;
 }
 
 Score SearchWorker::alpha_beta(Position& pos, int depth, Score alpha, Score beta, int ply, bool allow_null, Move excluded) {
@@ -292,8 +292,16 @@ Score SearchWorker::alpha_beta(Position& pos, int depth, Score alpha, Score beta
     }
 
     Score static_eval = in_chk ? -SCORE_INF : eval_pos(pos, ply);
+    if (!in_chk && tt_hit && std::abs(tt_score) < SCORE_MATE_IN_MAX) {
+        if (tte.flag == TT_EXACT ||
+            (tte.flag == TT_LOWER && tt_score > static_eval) ||
+            (tte.flag == TT_UPPER && tt_score < static_eval)) {
+            static_eval = tt_score;
+        }
+    }
     eval_stack[ply] = static_eval;
     bool improving = !in_chk && ply >= 2 && eval_stack[ply - 2] != -SCORE_INF && static_eval > eval_stack[ply - 2];
+    bool tt_capture = (tt_move != MOVE_NONE && move_is_capture(tt_move));
 
     if (excluded == MOVE_NONE) {
         // Razoring
@@ -311,10 +319,10 @@ Score SearchWorker::alpha_beta(Position& pos, int depth, Score alpha, Score beta
             if (static_eval - margin >= beta) return static_eval;
         }
 
-        // Null-move pruning (safe R)
+        // Null-move pruning (dynamic R + verification at high depth)
         if (allow_null && !is_pv && !in_chk && depth >= 3 && pos.has_non_pawn_material(pos.side_to_move())) {
             if (static_eval >= beta) {
-                int R = 2 + depth / 6 + (static_eval - beta >= 180 ? 1 : 0);
+                int R = 3 + depth / 6 + std::min(3, (static_eval - beta) / 200);
                 UndoInfo nu;
                 pos.make_null_move(nu);
                 move_stack[ply] = MOVE_NONE;
@@ -323,7 +331,16 @@ Score SearchWorker::alpha_beta(Position& pos, int depth, Score alpha, Score beta
                 Score nscore = -alpha_beta(pos, depth - 1 - R, -beta, -beta + 1, ply + 1, false);
                 pos.unmake_null_move(nu);
                 if (owner->is_stopped()) return 0;
-                if (nscore >= beta && nscore < SCORE_MATE_IN_MAX) return beta;
+                if (nscore >= beta && nscore < SCORE_MATE_IN_MAX) {
+                    if (depth >= 12) {
+                        // Verification search to guard against zugzwang in deep endgames
+                        Score vscore = alpha_beta(pos, depth - R, beta - 1, beta, ply, false);
+                        if (owner->is_stopped()) return 0;
+                        if (vscore >= beta) return vscore;
+                    } else {
+                        return nscore;
+                    }
+                }
             }
         }
 
@@ -441,18 +458,24 @@ Score SearchWorker::alpha_beta(Position& pos, int depth, Score alpha, Score beta
             score = -alpha_beta(pos, new_depth, -beta, -alpha, ply + 1, true);
         } else {
             int reduction = 0;
-            if (depth >= 3 && legal_moves >= 4 && !in_chk && !gives_check && is_quiet) {
-                reduction = owner->lmr_value(std::min(depth, 63), std::min(legal_moves, 63));
-                if (is_pv) --reduction;
-                if (improving) --reduction;
-                if (ply < MAX_PLY && (m == killers[ply][0] || m == killers[ply][1])) --reduction;
-                // Mikhail Tal tactical sharpness: calculate quiet moves attacking enemy king zone deeper!
-                if (eval::tal_overlay_enabled && (bb::king_zone[~us][pos.king_sq(~us)] & sq_bb(move_to(m)))) {
-                    --reduction;
+            if (depth >= 3 && legal_moves >= 4 && !in_chk && !gives_check) {
+                if (is_quiet) {
+                    reduction = owner->lmr_value(std::min(depth, 63), std::min(legal_moves, 63));
+                    if (is_pv) --reduction;
+                    if (!improving) ++reduction;
+                    if (tt_capture) ++reduction;
+                    if (ply < MAX_PLY && (m == killers[ply][0] || m == killers[ply][1])) --reduction;
+                    // Mikhail Tal tactical sharpness (only when TalOverlay is explicitly enabled)
+                    if (eval::tal_overlay_enabled && (bb::king_zone[~us][pos.king_sq(~us)] & sq_bb(move_to(m)))) {
+                        --reduction;
+                    }
+                    int hist = quiet_hist(us, m, moving, prev_piece, prev_move);
+                    reduction -= std::clamp(hist / 6000, -1, 2);
+                    reduction = std::clamp(reduction, 0, std::max(0, new_depth - 1));
+                } else if (depth >= 4 && is_capture && !is_promo && scores[i] < 0) {
+                    // Modest LMR for losing captures (SEE < 0)
+                    reduction = std::min(1, std::max(0, new_depth - 1));
                 }
-                int hist = quiet_hist(us, m, moving, prev_piece, prev_move);
-                reduction -= std::clamp(hist / 6000, -1, 2);
-                reduction = std::clamp(reduction, 0, std::max(0, new_depth - 1));
             }
 
             score = -alpha_beta(pos, new_depth - reduction, -alpha - 1, -alpha, ply + 1, true);
@@ -471,6 +494,9 @@ Score SearchWorker::alpha_beta(Position& pos, int depth, Score alpha, Score beta
         if (score > best_score) {
             best_score = score;
             best_move = m;
+            if (is_root && thread_id == 0) {
+                root_best_move = m;
+            }
             if (score > alpha) {
                 alpha = score;
                 if (alpha >= beta) {
@@ -538,7 +564,7 @@ void Searcher::init_lmr() {
     for (int d = 0; d < 64; ++d) {
         for (int m = 0; m < 64; ++m) {
             if (d == 0 || m == 0) lmr_table_[d][m] = 0;
-            else lmr_table_[d][m] = static_cast<int>(0.65 + std::log(d) * std::log(m) / 2.15);
+            else lmr_table_[d][m] = static_cast<int>(0.75 + std::log(d) * std::log(m) / 2.00);
         }
     }
 }
@@ -656,29 +682,31 @@ SearchResult Searcher::search(Position& pos, const SearchLimits& limits, bool pr
         }
     }
 
+    main_worker_.root_best_move = root_legal.moves[0];
     Score prev_score = 0;
     Move prev_best = MOVE_NONE;
     int stable_iters = 0;
 
     for (int d = 1; d <= max_depth; ++d) {
         Score score;
-        if (d >= 4) {
-            Score delta = 25;
+        if (d >= 5) {
+            Score delta = 18;
             Score alpha = prev_score - delta;
             Score beta = prev_score + delta;
             while (true) {
                 score = main_worker_.alpha_beta(pos, d, alpha, beta, 0, true);
                 if (stopped_.load(std::memory_order_relaxed)) break;
                 if (score <= alpha) {
-                    alpha = std::max(-SCORE_INF, alpha - delta);
-                    delta *= 2;
+                    beta = (alpha + beta) / 2;
+                    alpha = std::max(-SCORE_INF, score - delta);
+                    delta += delta / 2 + 5;
                 } else if (score >= beta) {
-                    beta = std::min(SCORE_INF, beta + delta);
-                    delta *= 2;
+                    beta = std::min(SCORE_INF, score + delta);
+                    delta += delta / 2 + 5;
                 } else {
                     break;
                 }
-                if (delta > 1200) {
+                if (delta > 1000) {
                     score = main_worker_.alpha_beta(pos, d, -SCORE_INF, SCORE_INF, 0, true);
                     break;
                 }
@@ -697,10 +725,15 @@ SearchResult Searcher::search(Position& pos, const SearchLimits& limits, bool pr
         Move pv[64];
         int pv_len = 0;
         extract_pv(pos, pv, pv_len, 24);
-        if (pv_len > 0) {
-            if (pv[0] == prev_best) ++stable_iters;
-            else { stable_iters = 0; prev_best = pv[0]; }
-            res.best_move = pv[0];
+        Move chosen = (main_worker_.root_best_move != MOVE_NONE) ? main_worker_.root_best_move : (pv_len > 0 ? pv[0] : MOVE_NONE);
+        if (chosen != MOVE_NONE) {
+            if (chosen == prev_best) ++stable_iters;
+            else { stable_iters = 0; prev_best = chosen; }
+            res.best_move = chosen;
+            if (pv_len == 0 || pv[0] != chosen) {
+                pv[0] = chosen;
+                pv_len = 1;
+            }
         }
 
         if (print_uci) {
