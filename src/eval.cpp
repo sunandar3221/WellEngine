@@ -280,6 +280,16 @@ Score evaluate(const Position& pos) {
                     int our_kd = chebyshev(ksq[us], next_sq);
                     int their_kd = chebyshev(ksq[them], next_sq);
                     score[us].eg += (their_kd * 5 - our_kd * 3) * (r - 2);
+
+                    // Rule of the Square: huge bonus when enemy has no non-pawn pieces and king can't catch passer
+                    if (!pos.has_non_pawn_material(them)) {
+                        int dist_promo = 7 - r;
+                        int tempo_adj = (pos.side_to_move() == us) ? 0 : 1;
+                        Square promo_sq = make_square(f, (us == WHITE) ? 7 : 0);
+                        if (chebyshev(ksq[them], promo_sq) > dist_promo + tempo_adj) {
+                            score[us].eg += 500 + r * 35;
+                        }
+                    }
                 }
 
                 // Rook behind passed pawn (Tarrasch rule - strongly confirmed by Texel tuning!)
@@ -301,11 +311,12 @@ Score evaluate(const Position& pos) {
                 score[us].eg -= 18;
             }
 
-            // Pawn storm toward enemy castled king
+            // Pawn storm toward enemy castled king (stronger on opposite-side castling!)
             int kf = file_of(ksq[them]);
             if (std::abs(f - kf) <= 1 && r >= 3) {
                 if (kf <= 2 || kf >= 5) {
-                    score[us].mg += (r - 2) * 9;
+                    bool opp_castled = std::abs(file_of(ksq[us]) - kf) >= 3;
+                    score[us].mg += (r - 2) * (opp_castled ? 14 : 9);
                 }
             }
         }
