@@ -4,15 +4,21 @@
 Requirements:
     pip install chess requests
 
-Usage:
-    python3 scripts/lichess_bot.py
-    (or pass --no-interactive with LICHESS_TOKEN set for headless mode)
+Features:
+    - Remembers your Lichess API token and settings in ~/.wellengine_bot.json (0600)
+    - Smart auto-detection for both repo layout (scripts/lichess_bot.py) and zip layout
+    - Auto-picks the right Android ABI (arm64-v8a / armeabi-v7a) and auto-chmod +x
+    - Automatically copies binary from /sdcard (noexec) to ~/wellengine_bin on Termux
+    - Interactive setup wizard & live console commands while running
 """
 
 import argparse
 import getpass
 import json
 import os
+import platform
+import shutil
+import stat
 import sys
 import threading
 import time
@@ -23,33 +29,141 @@ import chess.engine
 import requests
 
 LICHESS_API = "https://lichess.org"
+CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".wellengine_bot.json")
 
 
-def detect_default_engine(root: str) -> str:
-    candidates = [
-        os.path.join(root, "wellengine"),
-        os.path.join(root, "wellengine-android-arm64-v8a"),
-        os.path.join(root, "wellengine-android-armeabi-v7a"),
+def get_search_dirs() -> list[str]:
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    parent_dir = os.path.dirname(script_dir)
+    cwd = os.getcwd()
+    dirs: list[str] = []
+    for d in (script_dir, cwd, parent_dir):
+        if d and d not in dirs and os.path.isdir(d):
+            dirs.append(d)
+    return dirs
+
+
+def preferred_engine_names() -> list[str]:
+    mach = platform.machine().lower()
+    if any(k in mach for k in ("aarch64", "arm64")):
+        return [
+            "wellengine-android-arm64-v8a",
+            "wellengine",
+            "wellengine-android-armeabi-v7a",
+        ]
+    if mach.startswith("arm"):
+        return [
+            "wellengine-android-armeabi-v7a",
+            "wellengine",
+            "wellengine-android-arm64-v8a",
+        ]
+    return [
+        "wellengine",
+        "wellengine-android-arm64-v8a",
+        "wellengine-android-armeabi-v7a",
     ]
-    for path in candidates:
-        if os.path.isfile(path) and os.access(path, os.X_OK):
-            return path
-    return candidates[0]
 
 
-def list_nnue_weights(root: str) -> list[str]:
+def find_all_engines() -> list[str]:
+    names = preferred_engine_names()
     found: list[str] = []
-    weights_dir = os.path.join(root, "weights")
-    if os.path.isdir(weights_dir):
-        for name in sorted(os.listdir(weights_dir)):
-            if name.endswith(".nnue"):
-                found.append(os.path.join(weights_dir, name))
-    root_nnue = os.path.join(root, "wellengine.nnue")
-    if os.path.isfile(root_nnue):
-        found.append(root_nnue)
-    # Put wellengine_v6_18m.nnue first as default if present
+    for d in get_search_dirs():
+        for name in names:
+            p = os.path.join(d, name)
+            if os.path.isfile(p) and p not in found:
+                found.append(p)
+    return found
+
+
+def detect_default_engine() -> str:
+    found = find_all_engines()
+    if found:
+        return found[0]
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(script_dir, preferred_engine_names()[0])
+
+
+def list_nnue_weights() -> list[str]:
+    found: list[str] = []
+    seen_real: set[str] = set()
+    for base in get_search_dirs():
+        for sub in (base, os.path.join(base, "weights")):
+            if not os.path.isdir(sub):
+                continue
+            for name in sorted(os.listdir(sub)):
+                if name.endswith(".nnue"):
+                    p = os.path.join(sub, name)
+                    rp = os.path.realpath(p)
+                    if os.path.isfile(p) and rp not in seen_real:
+                        seen_real.add(rp)
+                        found.append(p)
     found.sort(key=lambda p: (0 if "v6_18m" in p else 1, p))
     return found
+
+
+def ensure_executable(engine_path: str) -> str:
+    """Ensure engine binary is executable; on Android /sdcard (noexec), copy to ~/wellengine_bin."""
+    engine_path = os.path.expanduser(engine_path)
+    if not os.path.isfile(engine_path):
+        return engine_path
+
+    # If on Android shared storage, Android mounts it noexec -> copy into Termux home
+    lower = os.path.abspath(engine_path).lower()
+    on_shared_storage = any(
+        lower.startswith(prefix)
+        for prefix in ("/storage/", "/sdcard/", "/mnt/sdcard/")
+    )
+    if on_shared_storage:
+        home_bin_dir = os.path.join(os.path.expanduser("~"), "wellengine_bin")
+        os.makedirs(home_bin_dir, exist_ok=True)
+        dest = os.path.join(home_bin_dir, os.path.basename(engine_path))
+        if not os.path.isfile(dest) or os.path.getsize(dest) != os.path.getsize(engine_path):
+            shutil.copy2(engine_path, dest)
+            print(f"[INFO] Binary disalin dari shared storage ke {dest} (agar bisa dieksekusi di Termux).", flush=True)
+        engine_path = dest
+
+    try:
+        mode = os.stat(engine_path).st_mode
+        if not (mode & stat.S_IXUSR):
+            os.chmod(engine_path, mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    except OSError:
+        pass
+    return engine_path
+
+
+def load_saved_config() -> dict:
+    if not os.path.isfile(CONFIG_PATH):
+        return {}
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_config(args: argparse.Namespace) -> None:
+    data = {
+        "token": args.token,
+        "engine": args.engine,
+        "nnue": args.nnue,
+        "threads": args.threads,
+        "hash": args.hash,
+        "no_tal": args.no_tal,
+        "tal_aggression": args.tal_aggression,
+        "contempt": args.contempt,
+        "no_book": args.no_book,
+        "max_games": args.max_games,
+        "mode": args.mode,
+        "allow_correspondence": args.allow_correspondence,
+        "move_overhead": args.move_overhead,
+    }
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.chmod(CONFIG_PATH, 0o600)
+    except OSError as exc:
+        print(f"[WARN] Gagal menyimpan konfigurasi ke {CONFIG_PATH}: {exc}", flush=True)
 
 
 def prompt_str(label: str, default: str = "") -> str:
@@ -82,53 +196,96 @@ def prompt_bool(label: str, default: bool = True) -> bool:
 
 
 def parse_args() -> argparse.Namespace:
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    default_engine = detect_default_engine(root)
-    weights = list_nnue_weights(root)
-    default_nnue = weights[0] if weights else os.path.join(root, "weights", "wellengine_v6_18m.nnue")
+    saved = load_saved_config()
+    weights = list_nnue_weights()
+    saved_engine = saved.get("engine", "")
+    default_engine = saved_engine if (saved_engine and os.path.isfile(saved_engine)) else detect_default_engine()
+    saved_nnue = saved.get("nnue", "")
+    default_nnue = saved_nnue if (saved_nnue and os.path.isfile(saved_nnue)) else (weights[0] if weights else "")
 
     p = argparse.ArgumentParser(description="Interactive Lichess Bot runner for WellEngine 4.3")
-    p.add_argument("--token", default=os.environ.get("LICHESS_TOKEN"), help="Lichess BOT API token (or env LICHESS_TOKEN)")
+    p.add_argument("--token", default=os.environ.get("LICHESS_TOKEN") or saved.get("token"), help="Lichess BOT API token (or env LICHESS_TOKEN)")
     p.add_argument("--engine", default=default_engine, help="Path to WellEngine binary")
     p.add_argument("--nnue", default=default_nnue, help="Path to NNUE weights file")
-    p.add_argument("--threads", type=int, default=2, help="UCI Threads (1-16)")
-    p.add_argument("--hash", type=int, default=128, help="UCI Hash in MB (1-1024)")
-    p.add_argument("--tal-aggression", type=int, default=150, help="TalAggression (50-250)")
-    p.add_argument("--no-tal", action="store_true", help="Disable TalOverlay")
-    p.add_argument("--contempt", type=int, default=20, help="UCI Contempt (-200..200)")
-    p.add_argument("--no-book", action="store_true", help="Disable OwnBook")
-    p.add_argument("--move-overhead", type=float, default=0.35, help="Seconds reserved for network latency")
-    p.add_argument("--max-games", type=int, default=2, help="Max concurrent games")
-    p.add_argument("--mode", choices=["both", "casual", "rated"], default="both", help="Challenge mode to accept")
-    p.add_argument("--allow-correspondence", action="store_true", help="Accept correspondence games")
+    p.add_argument("--threads", type=int, default=int(saved.get("threads", 2)), help="UCI Threads (1-16)")
+    p.add_argument("--hash", type=int, default=int(saved.get("hash", 128)), help="UCI Hash in MB (1-1024)")
+    p.add_argument("--tal-aggression", type=int, default=int(saved.get("tal_aggression", 150)), help="TalAggression (50-250)")
+    p.add_argument("--no-tal", action="store_true", default=bool(saved.get("no_tal", False)), help="Disable TalOverlay")
+    p.add_argument("--contempt", type=int, default=int(saved.get("contempt", 20)), help="UCI Contempt (-200..200)")
+    p.add_argument("--no-book", action="store_true", default=bool(saved.get("no_book", False)), help="Disable OwnBook")
+    p.add_argument("--move-overhead", type=float, default=float(saved.get("move_overhead", 0.35)), help="Seconds reserved for network latency")
+    p.add_argument("--max-games", type=int, default=int(saved.get("max_games", 2)), help="Max concurrent games")
+    p.add_argument("--mode", choices=["both", "casual", "rated"], default=saved.get("mode", "both"), help="Challenge mode to accept")
+    p.add_argument("--allow-correspondence", action="store_true", default=bool(saved.get("allow_correspondence", False)), help="Accept correspondence games")
+    p.add_argument("--setup", "--reset", action="store_true", help="Force re-run setup wizard and overwrite saved config")
     p.add_argument("--no-interactive", action="store_true", help="Skip interactive setup & console")
     return p.parse_args()
 
 
+def print_summary(args: argparse.Namespace) -> None:
+    tal_str = "OFF" if args.no_tal else f"ON ({args.tal_aggression})"
+    nnue_str = os.path.basename(args.nnue) if args.nnue else "HCE only"
+    tok_preview = f"{args.token[:7]}...{args.token[-4:]}" if args.token and len(args.token) > 12 else ("SET" if args.token else "MISSING")
+    print("=" * 56)
+    print("  WellEngine 4.3 — Lichess Bot")
+    print("=" * 56)
+    print(f"  Token  : {tok_preview} (tersimpan di ~/.wellengine_bot.json)")
+    print(f"  Engine : {args.engine}")
+    print(f"  NNUE   : {nnue_str}")
+    print(f"  Config : Threads={args.threads}, Hash={args.hash}MB, Tal={tal_str}, Mode={args.mode}, MaxGames={args.max_games}")
+    print("=" * 56)
+
+
 def interactive_setup(args: argparse.Namespace) -> argparse.Namespace:
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    # Fast start if already configured and user didn't pass --setup
+    has_valid_engine = bool(args.engine and os.path.isfile(args.engine))
+    if args.token and has_valid_engine and not args.setup:
+        print_summary(args)
+        ans = prompt_str("Tekan Enter untuk langsung jalan, atau ketik 'e' untuk edit", "").lower()
+        if ans not in ("e", "edit", "u", "ubah", "s", "setup"):
+            return args
+
     print("=" * 56)
     print("  WellEngine 4.3 — Interactive Lichess Bot Setup")
     print("=" * 56)
 
-    if not args.token:
-        while not args.token:
-            args.token = getpass.getpass("Lichess BOT API Token (hidden): ").strip()
-            if not args.token:
-                print("  Token tidak boleh kosong. Buat di https://lichess.org/account/oauth/token")
+    if not args.token or args.setup:
+        keep_msg = " (kosongkan untuk pakai token tersimpan)" if args.token else ""
+        while True:
+            entered = getpass.getpass(f"Lichess BOT API Token{keep_msg} (hidden): ").strip()
+            if entered:
+                args.token = entered
+                break
+            if args.token:
+                break
+            print("  Token tidak boleh kosong. Buat di https://lichess.org/account/oauth/token")
     else:
-        print("Token terdeteksi dari environment/argumen.")
+        print("Token terdeteksi & siap dipakai (tidak perlu input ulang).")
 
-    args.engine = prompt_str("Path binary engine", args.engine)
+    engines = find_all_engines()
+    if engines:
+        print("\nPilih binary engine:")
+        for idx, path in enumerate(engines, 1):
+            print(f"  {idx}) {path}")
+        print(f"  {len(engines) + 1}) Input path manual")
+        default_idx = engines.index(args.engine) + 1 if args.engine in engines else 1
+        choice = prompt_int("Nomor pilihan", default_idx, 1, len(engines) + 1)
+        if choice == len(engines) + 1:
+            args.engine = prompt_str("Path binary engine", args.engine)
+        else:
+            args.engine = engines[choice - 1]
+    else:
+        print("\n[WARN] Binary engine tidak ditemukan otomatis di folder saat ini.")
+        args.engine = prompt_str("Path binary engine", args.engine)
 
-    weights = list_nnue_weights(root)
+    weights = list_nnue_weights()
     if weights:
         print("\nPilih file NNUE weights:")
         for idx, path in enumerate(weights, 1):
-            rel = os.path.relpath(path, root)
-            print(f"  {idx}) {rel}")
+            print(f"  {idx}) {os.path.basename(path)}  ({path})")
         print(f"  {len(weights) + 1}) Tanpa NNUE (HCE only)")
-        choice = prompt_int("Nomor pilihan", 1, 1, len(weights) + 1)
+        default_w = weights.index(args.nnue) + 1 if args.nnue in weights else 1
+        choice = prompt_int("Nomor pilihan", default_w, 1, len(weights) + 1)
         args.nnue = "" if choice == len(weights) + 1 else weights[choice - 1]
     else:
         args.nnue = prompt_str("Path file NNUE (kosongkan untuk HCE)", args.nnue)
@@ -148,10 +305,13 @@ def interactive_setup(args: argparse.Namespace) -> argparse.Namespace:
     print("  1) Casual & Rated")
     print("  2) Casual saja")
     print("  3) Rated saja")
-    m_choice = prompt_int("Pilih mode", 1, 1, 3)
+    m_def = {"both": 1, "casual": 2, "rated": 3}.get(args.mode, 1)
+    m_choice = prompt_int("Pilih mode", m_def, 1, 3)
     args.mode = {1: "both", 2: "casual", 3: "rated"}[m_choice]
     args.allow_correspondence = prompt_bool("Terima game correspondence?", args.allow_correspondence)
-    print("")
+
+    save_config(args)
+    print(f"\n[SAVED] Pengaturan & token disimpan ke {CONFIG_PATH} (tidak akan ditanya lagi).\n")
     return args
 
 
@@ -179,7 +339,8 @@ class BotState:
 
 
 def open_engine(args: argparse.Namespace) -> chess.engine.SimpleEngine:
-    engine = chess.engine.SimpleEngine.popen_uci(args.engine)
+    engine_path = ensure_executable(args.engine)
+    engine = chess.engine.SimpleEngine.popen_uci(engine_path)
     if args.nnue and os.path.exists(args.nnue):
         # IMPORTANT: set NNUEFile BEFORE UseNNUE so nnue::loaded is true.
         engine.configure({"NNUEFile": args.nnue})
@@ -317,12 +478,12 @@ def play_game(game_id: str, session: requests.Session, bstate: BotState):
 def print_help():
     print(
         "\nPerintah interaktif:\n"
-        "  status            - Lihat status bot, skor, dan game aktif\n"
-        "  challenge         - Kirim tantangan ke user/bot Lichess lain\n"
-        "  pause / resume    - Jeda / lanjutkan menerima tantangan baru\n"
+        "  status              - Lihat status bot, skor, dan game aktif\n"
+        "  challenge           - Kirim tantangan ke user/bot Lichess lain\n"
+        "  pause / resume      - Jeda / lanjutkan menerima tantangan baru\n"
         "  tal <50-250|on|off> - Ubah Mikhail Tal overlay untuk game baru\n"
-        "  help              - Tampilkan daftar perintah\n"
-        "  quit              - Hentikan bot dengan rapi\n",
+        "  help                - Tampilkan daftar perintah\n"
+        "  quit                - Hentikan bot dengan rapi\n",
         flush=True,
     )
 
@@ -397,16 +558,19 @@ def interactive_console(session: requests.Session, bstate: BotState):
                 print("Gunakan: tal <50-250|on|off>", flush=True)
             elif parts[1].lower() == "off":
                 bstate.args.no_tal = True
-                print("TalOverlay dimatikan untuk game baru.", flush=True)
+                save_config(bstate.args)
+                print("TalOverlay dimatikan (dan disimpan).", flush=True)
             elif parts[1].lower() == "on":
                 bstate.args.no_tal = False
-                print(f"TalOverlay diaktifkan ({bstate.args.tal_aggression}) untuk game baru.", flush=True)
+                save_config(bstate.args)
+                print(f"TalOverlay diaktifkan ({bstate.args.tal_aggression}).", flush=True)
             else:
                 try:
                     val = max(50, min(250, int(parts[1])))
                     bstate.args.no_tal = False
                     bstate.args.tal_aggression = val
-                    print(f"TalAggression diubah ke {val} untuk game baru.", flush=True)
+                    save_config(bstate.args)
+                    print(f"TalAggression diubah ke {val} (dan disimpan).", flush=True)
                 except ValueError:
                     print("Nilai tidak valid. Gunakan angka 50-250, 'on', atau 'off'.", flush=True)
         elif cmd == "challenge":
@@ -428,9 +592,25 @@ def main() -> int:
         print("ERROR: Missing Lichess API token.", file=sys.stderr)
         print("Set LICHESS_TOKEN env var or pass --token lip_xxx", file=sys.stderr)
         return 1
+
+    args.engine = ensure_executable(args.engine)
     if not os.path.isfile(args.engine):
-        print(f"ERROR: Engine binary not found: {args.engine}", file=sys.stderr)
-        print("Build it first with: make -j4  (atau ./scripts/build_android.sh)", file=sys.stderr)
+        print(f"ERROR: Binary engine tidak ditemukan: {args.engine}", file=sys.stderr)
+        print(f"Folder yang dicek: {get_search_dirs()}", file=sys.stderr)
+        print("Pastikan 'wellengine-android-arm64-v8a' (atau 'wellengine') ada di folder yang sama dengan lichess_bot.py.", file=sys.stderr)
+        return 1
+
+    # Save valid token/engine immediately so future runs don't re-prompt
+    if not args.no_interactive:
+        save_config(args)
+
+    # Quick engine self-test before connecting to Lichess
+    try:
+        test_eng = open_engine(args)
+        test_eng.quit()
+    except Exception as exc:
+        print(f"ERROR: Gagal menjalankan engine '{args.engine}': {exc}", file=sys.stderr)
+        print("Di Termux Android, pastikan file diekstrak ke dalam folder home (~), bukan /sdcard/.", file=sys.stderr)
         return 1
 
     session = requests.Session()
@@ -439,6 +619,7 @@ def main() -> int:
     acct = session.get(f"{LICHESS_API}/api/account", timeout=15)
     if acct.status_code != 200:
         print(f"ERROR: Auth failed ({acct.status_code}): {acct.text}", file=sys.stderr)
+        print("Jalankan ulang dengan --setup untuk mengganti token.", file=sys.stderr)
         return 1
     account = acct.json()
     bot_id = account.get("id", "")
