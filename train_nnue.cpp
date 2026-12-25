@@ -12,7 +12,7 @@
 #include <thread>
 
 static constexpr int INPUT_SIZE = 768;
-static constexpr int HIDDEN_SIZE = 128;
+static constexpr int HIDDEN_SIZE = 256;
 static constexpr int QA = 255;
 static constexpr int QB = 64;
 static constexpr double SIGMOID_K = 1.0 / 400.0;
@@ -159,7 +159,7 @@ static void save_quantized(const std::string& path,
                            const AdamParam& w2, const AdamParam& b2) {
     std::ofstream ofs(path, std::ios::binary);
     if (!ofs) return;
-    const char magic[8] = {'W','E','N','N','U','E','0','1'};
+    const char magic[8] = {'W','E','N','N','U','E','0','2'};
     int32_t in_sz = INPUT_SIZE, h_sz = HIDDEN_SIZE;
     ofs.write(magic, 8);
     ofs.write(reinterpret_cast<const char*>(&in_sz), sizeof(in_sz));
@@ -174,7 +174,8 @@ static void save_quantized(const std::string& path,
         ofs.write(reinterpret_cast<const char*>(&v), sizeof(v));
     }
     for (float x : w2.w) {
-        int16_t v = static_cast<int16_t>(std::clamp<int32_t>(static_cast<int32_t>(std::lround(x * QB)), -32767, 32767));
+        // Clamp to [-125, 125] so u * w2 (max 255 * 125 = 31875) never overflows int16_t in AVX2 SCReLU
+        int16_t v = static_cast<int16_t>(std::clamp<int32_t>(static_cast<int32_t>(std::lround(x * QB)), -125, 125));
         ofs.write(reinterpret_cast<const char*>(&v), sizeof(v));
     }
     int32_t qb2 = static_cast<int32_t>(std::lround(b2.w[0] * QA * QB));

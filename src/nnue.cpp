@@ -16,7 +16,7 @@ bool enabled = false;
 bool loaded = false;
 Network net;
 
-static constexpr char MAGIC[8] = {'W','E','N','N','U','E','0','1'};
+static constexpr char MAGIC[8] = {'W','E','N','N','U','E','0','2'};
 
 bool load(const std::string& path) {
     std::ifstream ifs(path, std::ios::binary);
@@ -98,15 +98,42 @@ Score evaluate(const Accumulator& acc, Color stm) {
 
     int64_t sum = 0;
 
-    // SCReLU: clamp(x, 0, QA)^2 * w2
+#ifdef __AVX2__
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i qa_v = _mm256_set1_epi16(static_cast<int16_t>(QA));
+    __m256i vsum0 = _mm256_setzero_si256();
+    __m256i vsum1 = _mm256_setzero_si256();
+
+    for (int i = 0; i < HIDDEN_SIZE; i += 16) {
+        // Side to move
+        __m256i u = _mm256_load_si256(reinterpret_cast<const __m256i*>(us + i));
+        u = _mm256_max_epi16(zero, _mm256_min_epi16(qa_v, u));
+        __m256i wu = _mm256_load_si256(reinterpret_cast<const __m256i*>(net.w2[0] + i));
+        __m256i uw = _mm256_mullo_epi16(u, wu);
+        vsum0 = _mm256_add_epi32(vsum0, _mm256_madd_epi16(u, uw));
+
+        // Opponent
+        __m256i t = _mm256_load_si256(reinterpret_cast<const __m256i*>(them + i));
+        t = _mm256_max_epi16(zero, _mm256_min_epi16(qa_v, t));
+        __m256i wt = _mm256_load_si256(reinterpret_cast<const __m256i*>(net.w2[1] + i));
+        __m256i tw = _mm256_mullo_epi16(t, wt);
+        vsum1 = _mm256_add_epi32(vsum1, _mm256_madd_epi16(t, tw));
+    }
+
+    __m256i total = _mm256_add_epi32(vsum0, vsum1);
+    alignas(32) int32_t lane[8];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lane), total);
+    sum = static_cast<int64_t>(lane[0]) + lane[1] + lane[2] + lane[3]
+        + static_cast<int64_t>(lane[4]) + lane[5] + lane[6] + lane[7];
+#else
     for (int i = 0; i < HIDDEN_SIZE; ++i) {
         int32_t u = std::clamp<int32_t>(us[i], 0, QA);
         int32_t t = std::clamp<int32_t>(them[i], 0, QA);
         sum += static_cast<int64_t>(u * u) * net.w2[0][i];
         sum += static_cast<int64_t>(t * t) * net.w2[1][i];
     }
+#endif
 
-    // Divide by QA to account for one factor of QA in u*u, then scale to centipawns
     int64_t out = (sum / QA) + net.b2;
     int64_t cp = (out * EVAL_SCALE) / (static_cast<int64_t>(QA) * QB);
     return static_cast<Score>(std::clamp<int64_t>(cp, -SCORE_MATE_IN_MAX + 100, SCORE_MATE_IN_MAX - 100));

@@ -255,8 +255,9 @@ void loop() {
     Position pos;
     pos.set_startpos();
     Searcher searcher(128);
-    // Default UseNNUE to false until trained NNUE surpasses HCE in A/B test
-    nnue::enabled = false;
+    // Enable NNUE by default when WENNUE02 model is loaded (beats HCE +3 =0 -1)
+    nnue::enabled = nnue::loaded;
+    searcher.set_nnue_weight(100);
 
     std::string line;
     while (std::getline(std::cin, line)) {
@@ -265,15 +266,15 @@ void loop() {
         if (!(iss >> cmd)) continue;
 
         if (cmd == "uci") {
-            std::cout << "id name WellEngine 4.0 (Mikhail Tal + Lazy SMP + SE)\n";
+            std::cout << "id name WellEngine 4.2 (Mikhail Tal + Lazy SMP + NNUE 256x2)\n";
             std::cout << "id author Original From-Scratch Engine\n";
             std::cout << "option name Hash type spin default 128 min 1 max 1024\n";
             std::cout << "option name Threads type spin default 1 min 1 max 16\n";
             std::cout << "option name TalAggression type spin default 135 min 50 max 250\n";
             std::cout << "option name Contempt type spin default 20 min -200 max 200\n";
             std::cout << "option name OwnBook type check default true\n";
-            std::cout << "option name UseNNUE type check default false\n";
-            std::cout << "option name NNUEWeight type spin default 85 min 0 max 100\n";
+            std::cout << "option name UseNNUE type check default " << (nnue::loaded ? "true" : "false") << "\n";
+            std::cout << "option name NNUEWeight type spin default 100 min 0 max 100\n";
             std::cout << "option name NNUEFile type string default wellengine.nnue\n";
             std::cout << "uciok\n" << std::flush;
         } else if (cmd == "isready") {

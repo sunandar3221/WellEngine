@@ -10,7 +10,7 @@ namespace well {
 namespace nnue {
 
 constexpr int INPUT_SIZE = 768;   // 2 * 6 * 64
-constexpr int HIDDEN_SIZE = 128;  // per perspective
+constexpr int HIDDEN_SIZE = 256;  // per perspective (upgraded from 128 -> 256)
 constexpr int QA = 255;           // accumulator quantization scale
 constexpr int QB = 64;            // output weight quantization scale
 constexpr int EVAL_SCALE = 400;   // centipawn scaling
