@@ -197,7 +197,7 @@ int main(int argc, char** argv) {
     int num_threads = (argc > 6) ? std::max(1, std::min(16, std::stoi(argv[6]))) : 4;
 
     std::vector<Sample> data;
-    data.reserve(300000);
+    data.reserve(650000);
     std::ifstream ifs(data_path);
     std::string line;
     while (std::getline(ifs, line)) {
@@ -212,7 +212,7 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < data.size(); ++i) all_idx[i] = static_cast<int>(i);
     std::shuffle(all_idx.begin(), all_idx.end(), rng);
 
-    size_t val_sz = std::min<size_t>(10000, data.size() / 10);
+    size_t val_sz = std::min<size_t>(15000, data.size() / 10);
     std::vector<int> val_idx(all_idx.begin(), all_idx.begin() + val_sz);
     std::vector<int> train_idx(all_idx.begin() + val_sz, all_idx.end());
     std::cout << "Split: train=" << train_idx.size() << " | val=" << val_idx.size() << "\n";
@@ -229,7 +229,7 @@ int main(int argc, char** argv) {
     std::vector<GradBuf> gbufs(num_threads);
     for (auto& gb : gbufs) gb.init();
 
-    const int batch_size = 2048;
+    const int batch_size = 4096;
     const float beta1 = 0.9f, beta2 = 0.999f, eps = 1e-8f;
     const float wd = 1e-5f;
     int t_step = 0;
