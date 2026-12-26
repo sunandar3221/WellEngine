@@ -18,9 +18,12 @@ src/%.o: src/%.cpp
 android:
 	./scripts/build_android.sh
 
+trainer:
+	$(CXX) -std=c++20 -O3 -march=native -DNDEBUG -Wall -Wextra -pthread -o train_nnue train_nnue.cpp
+
 -include $(DEPS)
 
 clean:
 	rm -f $(OBJS) $(DEPS) $(TARGET) wellengine-android-*
 
-.PHONY: all clean android
+.PHONY: all clean android trainer

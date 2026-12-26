@@ -35,7 +35,7 @@ void SearchWorker::clear_heuristics() {
 
 Score SearchWorker::eval_pos(const Position& pos, int ply) const {
     if (nnue::enabled && nnue::loaded) {
-        Score ns = nnue::evaluate(acc_stack[ply], pos.side_to_move()) + eval::tal_overlay(pos);
+        Score ns = nnue::evaluate(acc_stack[ply], pos) + eval::tal_overlay(pos);
         int w = owner->nnue_weight();
         if (w >= 100) return ns;
         Score hs = eval::evaluate(pos);
@@ -48,39 +48,7 @@ void SearchWorker::apply_acc_move(const Position& pos, Move m, Piece moving, Pie
     if (!(nnue::enabled && nnue::loaded)) return;
 
     acc_stack[ply + 1] = acc_stack[ply];
-    nnue::Accumulator& acc = acc_stack[ply + 1];
-
-    Square from = move_from(m);
-    Square to = move_to(m);
-    Color us = piece_color(moving);
-    PieceType pt = piece_type(moving);
-    PieceType promo = move_promo(m);
-
-    nnue::update_feature_sub(acc, us, pt, from);
-
-    if (captured != NO_PIECE) {
-        Square cap_sq = move_is_ep(m) ? ((us == WHITE) ? (to - 8) : (to + 8)) : to;
-        nnue::update_feature_sub(acc, piece_color(captured), piece_type(captured), cap_sq);
-    }
-
-    if (promo != NO_PIECE_TYPE) nnue::update_feature_add(acc, us, promo, to);
-    else nnue::update_feature_add(acc, us, pt, to);
-
-    if (move_is_castle(m)) {
-        if (to == SQ_G1) {
-            nnue::update_feature_sub(acc, WHITE, ROOK, SQ_H1);
-            nnue::update_feature_add(acc, WHITE, ROOK, SQ_F1);
-        } else if (to == SQ_C1) {
-            nnue::update_feature_sub(acc, WHITE, ROOK, SQ_A1);
-            nnue::update_feature_add(acc, WHITE, ROOK, SQ_D1);
-        } else if (to == SQ_G8) {
-            nnue::update_feature_sub(acc, BLACK, ROOK, SQ_H8);
-            nnue::update_feature_add(acc, BLACK, ROOK, SQ_F8);
-        } else if (to == SQ_C8) {
-            nnue::update_feature_sub(acc, BLACK, ROOK, SQ_A8);
-            nnue::update_feature_add(acc, BLACK, ROOK, SQ_D8);
-        }
-    }
+    nnue::apply_move(pos, acc_stack[ply + 1], m, moving, captured);
 }
 
 int SearchWorker::quiet_hist(Color us, Move m, Piece moving, Piece prev_piece, Move prev_move) const {

@@ -308,7 +308,7 @@ void loop() {
         if (!(iss >> cmd)) continue;
 
         if (cmd == "uci") {
-            std::cout << "id name WellEngine 4.4 (NNUE 256x2 MaxElo)\n";
+            std::cout << "id name WellEngine 5.0 (WENNUE03 + WENNUE02)\n";
             std::cout << "id author Original From-Scratch Engine\n";
             std::cout << "option name Hash type spin default 128 min 1 max 1024\n";
             std::cout << "option name Threads type spin default 1 min 1 max 16\n";
@@ -342,7 +342,7 @@ void loop() {
             pos.print();
         } else if (cmd == "eval") {
             std::cout << "HCE: " << eval::evaluate(pos) << " cp";
-            if (nnue::loaded) std::cout << " | NNUE: " << nnue::evaluate(pos) << " cp";
+            if (nnue::loaded) std::cout << " | NNUE v" << nnue::version << ": " << nnue::evaluate(pos) << " cp";
             std::cout << "\n" << std::flush;
         } else if (cmd == "quit") {
             break;
